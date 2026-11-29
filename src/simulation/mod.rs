@@ -5,7 +5,7 @@ pub mod seasonality;
 
 use bacnet_rs::object::ObjectType;
 use bacnet_rs::property::PropertyValue;
-use chrono::Local;
+use jiff::{tz::TimeZone, Timestamp};
 
 use crate::config::{ConfigError, SimulatorConfig};
 use models::SimulatedDevice;
@@ -29,10 +29,11 @@ impl Simulation {
     }
 
     pub fn update(&mut self, dt_seconds: f64) {
-        let now = Local::now();
-        let occupancy = self.engine.get_occupancy(now) as f32;
-        let outside_temp = self.engine.get_outside_temp(now) as f32;
-        let now_secs = now.timestamp() as f64 + now.timestamp_subsec_micros() as f64 / 1_000_000.0;
+        let now = Timestamp::now().to_zoned_datetime(TimeZone::system());
+        let occupancy = self.engine.get_occupancy(now.clone()) as f32;
+        let outside_temp = self.engine.get_outside_temp(now.clone()) as f32;
+        let ts = now.timestamp();
+        let now_secs = ts.as_second() as f64 + ts.subsec_microsecond() as f64 / 1_000_000.0;
 
         for device in &mut self.devices {
             device.tick(dt_seconds as f32, now_secs, occupancy, outside_temp);
