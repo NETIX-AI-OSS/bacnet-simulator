@@ -228,148 +228,101 @@ impl SimulatorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    fn tp(label: &str, object_type: &str, profile: ProfileSpec) -> TemplatePointSpec {
+        TemplatePointSpec {
+            label: label.into(),
+            object_type: object_type.into(),
+            units: None,
+            profile,
+        }
+    }
 
     fn sample_config() -> SimulatorConfig {
-        let mut templates = HashMap::new();
-        templates.insert(
+        let templates = HashMap::from([(
             "tpl_a".to_string(),
             AssetTemplate {
                 description: "test".into(),
                 points: vec![
-                    TemplatePointSpec {
-                        label: "p1".into(),
-                        object_type: "analog_input".into(),
-                        units: None,
-                        profile: ProfileSpec::Constant { value: 1.0 },
-                    },
-                    TemplatePointSpec {
-                        label: "p2".into(),
-                        object_type: "analog_input".into(),
-                        units: None,
-                        profile: ProfileSpec::Constant { value: 2.0 },
-                    },
-                    TemplatePointSpec {
-                        label: "p3".into(),
-                        object_type: "binary_input".into(),
-                        units: None,
-                        profile: ProfileSpec::ConstantBool { value: true },
-                    },
+                    tp("p1", "analog_input", ProfileSpec::Constant { value: 1.0 }),
+                    tp("p2", "analog_input", ProfileSpec::Constant { value: 2.0 }),
+                    tp("p3", "binary_input", ProfileSpec::ConstantBool { value: true }),
                 ],
             },
-        );
+        )]);
         SimulatorConfig {
-            building: BuildingConfig {
-                name: "T".into(),
-                location: None,
-                timezone: None,
-            },
+            building: BuildingConfig { name: "T".into(), location: None, timezone: None },
             seasonality: SeasonalityConfig {
-                weekly_schedule: WeeklySchedule {
-                    weekday_occupancy: vec![],
-                    weekend_occupancy: vec![],
-                },
+                weekly_schedule: WeeklySchedule { weekday_occupancy: vec![], weekend_occupancy: vec![] },
             },
-            id_policy: IdPolicy {
-                device_id_base: 10000,
-                per_template_block: 100,
-            },
+            id_policy: IdPolicy { device_id_base: 10000, per_template_block: 100 },
             templates,
-            instances: vec![AssetInstanceSpec {
-                template: "tpl_a".into(),
-                name_prefix: "A".into(),
-                zone: None,
-                count: 3,
-            }],
+            instances: vec![AssetInstanceSpec { template: "tpl_a".into(), name_prefix: "A".into(), zone: None, count: 3 }],
         }
     }
 
     #[test]
-    fn expansion_assigns_unique_device_ids() {
-        let cfg = sample_config();
-        let devs = cfg.expand().unwrap();
-        assert_eq!(devs.len(), 3);
+    fn expansion_assigns_unique_device_and_global_object_ids() {
+        let devs = sample_config().expand().unwrap();
         let ids: Vec<u32> = devs.iter().map(|d| d.device_id).collect();
+        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(ids, vec![10100, 10101, 10102]);
-        let mut s = std::collections::HashSet::new();
-        for id in &ids {
-            assert!(s.insert(*id));
-        }
+        assert_eq!(names, vec!["A-001", "A-002", "A-003"]);
+
+        // Object instance counters increment globally across devices per object_type
+        let instances_of = |dev: &DeviceSpec, ty: &str| -> Vec<u32> {
+            dev.points.iter().filter(|p| p.object_type == ty).map(|p| p.instance).collect()
+        };
+        assert_eq!(instances_of(&devs[0], "analog_input"), vec![1, 2]);
+        assert_eq!(instances_of(&devs[1], "analog_input"), vec![3, 4]);
+        assert_eq!(instances_of(&devs[1], "binary_input"), vec![2]);
     }
 
     #[test]
-    fn expansion_assigns_unique_object_ids_per_type_per_device() {
-        let cfg = sample_config();
-        let devs = cfg.expand().unwrap();
-        let d0 = &devs[0];
-        let mut seen = std::collections::HashSet::new();
-        for p in &d0.points {
-            assert!(seen.insert((p.object_type.clone(), p.instance)));
-        }
-        // Two analog_input points => instances 1, 2
-        let ai: Vec<u32> = d0
-            .points
-            .iter()
-            .filter(|p| p.object_type == "analog_input")
-            .map(|p| p.instance)
-            .collect();
-        assert_eq!(ai, vec![1, 2]);
-        // One binary_input => instance 1
-        let bi: Vec<u32> = d0
-            .points
-            .iter()
-            .filter(|p| p.object_type == "binary_input")
-            .map(|p| p.instance)
-            .collect();
-        assert_eq!(bi, vec![1]);
+    fn expansion_and_loading_report_structured_errors() {
+        let mut over = sample_config();
+        over.instances[0].count = 101;
+        let err = over.expand().unwrap_err();
+        assert!(matches!(err, ConfigError::CountExceedsBlock { count: 101, block: 100, .. }));
+        assert!(err.to_string().contains("exceeds per_template_block"));
+
+        let mut unknown = sample_config();
+        unknown.instances[0].template = "nope".into();
+        let err = unknown.expand().unwrap_err();
+        assert!(matches!(err, ConfigError::UnknownTemplate(_)));
+        assert!(err.to_string().contains("unknown template: nope"));
+
+        let io_err = SimulatorConfig::load_from_file("/nonexistent/bacnet-sim-missing.yaml").unwrap_err();
+        assert!(matches!(io_err, ConfigError::Io(_)));
+        assert!(io_err.to_string().contains("io error:"));
+
+        let yaml_err = serde_yaml_bw::from_str::<SimulatorConfig>("not: [valid")
+            .map_err(ConfigError::Yaml)
+            .unwrap_err();
+        assert!(yaml_err.to_string().contains("yaml error:"));
     }
 
     #[test]
-    fn expansion_errors_when_count_exceeds_block() {
-        let mut cfg = sample_config();
-        cfg.instances[0].count = 101;
-        assert!(matches!(
-            cfg.expand(),
-            Err(ConfigError::CountExceedsBlock { .. })
-        ));
-    }
-
-    #[test]
-    fn expansion_errors_on_unknown_template() {
-        let mut cfg = sample_config();
-        cfg.instances[0].template = "nope".into();
-        assert!(matches!(cfg.expand(), Err(ConfigError::UnknownTemplate(_))));
-    }
-
-    #[test]
-    fn embedded_default_config_parses() {
-        SimulatorConfig::load_default_embedded().expect("embedded default config must parse");
-    }
-
-    #[test]
-    fn write_default_config_round_trip() {
-        let dir = std::env::temp_dir().join(format!("bacnet-write-{}", std::process::id()));
+    fn config_file_helpers_create_overwrite_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("bacnet-cfg-io-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-        SimulatorConfig::write_default_config(&path).unwrap();
-        let loaded = SimulatorConfig::load_from_file(path.to_str().unwrap()).unwrap();
+        let nested = dir.join("sub").join("config.yaml");
+
+        assert!(SimulatorConfig::ensure_config_file(&nested).unwrap());
+        assert!(!SimulatorConfig::ensure_config_file(&nested).unwrap());
+        let loaded = SimulatorConfig::load_from_file(nested.to_str().unwrap()).unwrap();
         assert!(!loaded.instances.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn ensure_config_file_writes_only_when_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "bacnet-sim-config-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
+        let custom = sample_config();
+        let custom_path = dir.join("custom").join("config.yaml");
+        SimulatorConfig::write_config(&custom_path, &custom).unwrap();
+        let round_tripped = SimulatorConfig::load_from_file(custom_path.to_str().unwrap()).unwrap();
+        assert_eq!(round_tripped.building.name, "T");
 
-        assert!(SimulatorConfig::ensure_config_file(&path).unwrap());
-        assert!(path.is_file());
-        assert!(!SimulatorConfig::ensure_config_file(&path).unwrap());
+        let default_path = dir.join("default").join("config.yaml");
+        SimulatorConfig::write_default_config(&default_path).unwrap();
+        assert!(default_path.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -379,30 +332,17 @@ mod tests {
         let cfg = SimulatorConfig::load_from_file("config.yaml").expect("load real config");
         let devs = cfg.expand().expect("expand real config");
         let total_points: usize = devs.iter().map(|d| d.points.len()).sum();
-        assert!(
-            devs.len() >= 200 && devs.len() <= 320,
-            "device count out of expected band: {}",
-            devs.len()
-        );
-        assert!(
-            total_points >= 1400 && total_points <= 1600,
-            "point count out of expected band: {}",
-            total_points
-        );
+        assert!((200..=320).contains(&devs.len()), "device count: {}", devs.len());
+        assert!((1400..=1600).contains(&total_points), "point count: {total_points}");
 
-        let mut device_ids = std::collections::HashSet::new();
-        // (object_type, instance) must be unique globally, not per-device
-        let mut global_tuples = std::collections::HashSet::new();
+        let mut device_ids = HashSet::new();
+        let mut global_tuples = HashSet::new();
         for d in &devs {
-            assert!(
-                device_ids.insert(d.device_id),
-                "duplicate device_id {}",
-                d.device_id
-            );
+            assert!(device_ids.insert(d.device_id), "duplicate device_id {}", d.device_id);
             for p in &d.points {
                 assert!(
                     global_tuples.insert((p.object_type.clone(), p.instance)),
-                    "duplicate (type,instance) ({}, {}) across devices (device {})",
+                    "duplicate ({}, {}) on device {}",
                     p.object_type,
                     p.instance,
                     d.device_id

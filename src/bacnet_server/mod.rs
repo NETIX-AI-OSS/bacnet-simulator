@@ -372,118 +372,206 @@ fn wrap_unicast_npdu(apdu: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::minimal::{MinimalConfigOptions, PresetSize};
+    use crate::config::SimulatorConfig;
+    use crate::simulation::registry::build_device_registry;
+    use bacnet_rs::app::{MaxApduSize, MaxSegments};
+    use bacnet_rs::object::{ObjectIdentifier, ObjectType, PropertyIdentifier};
+    use bacnet_rs::service::{ReadPropertyRequest, ReadPropertyResponse, WhoIsRequest};
+    use bacnet_services::common::PropertyReference;
+    use bacnet_services::rpm::{
+        ReadAccessSpecification, ReadPropertyMultipleACK, ReadPropertyMultipleRequest,
+    };
+    use bytes::BytesMut;
 
-    // --- Helpers, build minimal BVLC frames for extract_apdu tests ---
-
-    /// Build an Original-Unicast (0x0A) or Broadcast (0x0B) BVLC frame around `npdu_apdu` (raw NPDU+APDU, no BVLC header).
-    fn bvlc_frame(function: u8, npdu_apdu: &[u8]) -> Vec<u8> {
-        let total = 4 + npdu_apdu.len();
+    fn bvlc_frame(function: u8, payload: &[u8]) -> Vec<u8> {
+        let total = 4 + payload.len();
         let mut frame = vec![0x81, function, (total >> 8) as u8, (total & 0xFF) as u8];
-        frame.extend_from_slice(npdu_apdu);
+        frame.extend_from_slice(payload);
         frame
     }
 
-    /// Build a minimal 2-byte NPDU (version=1, control=0) followed by a synthetic APDU byte sequence.
     fn minimal_npdu_apdu(apdu: &[u8]) -> Vec<u8> {
-        // NPDU version + control (2 bytes minimum decoded by bacnet-rs Npdu::decode).
-        let mut v = vec![0x01, 0x00]; // version=1, control=0
+        let mut v = vec![0x01, 0x00];
         v.extend_from_slice(apdu);
         v
     }
 
-    // --- extract_apdu ---
-
     #[test]
-    fn extract_apdu_rejects_non_0x81_leading_byte() {
-        let mut frame = bvlc_frame(0x0A, &minimal_npdu_apdu(&[0x10, 0x08]));
-        frame[0] = 0x82;
-        assert!(extract_apdu(&frame).is_none());
+    fn extract_apdu_accepts_valid_bvlc_functions_and_round_trips_wrap() {
+        let apdu = &[0x10, 0x08];
+        let npdu_apdu = minimal_npdu_apdu(apdu);
+        let mut forwarded = vec![0u8; 6];
+        forwarded.extend_from_slice(&npdu_apdu);
+
+        for frame in [
+            bvlc_frame(0x0A, &npdu_apdu),
+            bvlc_frame(0x0B, &npdu_apdu),
+            bvlc_frame(0x04, &forwarded),
+            wrap_unicast_npdu(apdu).unwrap(),
+        ] {
+            assert_eq!(extract_apdu(&frame).as_deref(), Some(&apdu[..]));
+        }
     }
 
     #[test]
-    fn extract_apdu_rejects_frame_too_short() {
-        assert!(extract_apdu(&[]).is_none());
-        assert!(extract_apdu(&[0x81, 0x0A, 0x00]).is_none()); // only 3 bytes
-    }
-
-    #[test]
-    fn extract_apdu_rejects_length_mismatch() {
+    fn extract_apdu_rejects_malformed_frames() {
         let npdu_apdu = minimal_npdu_apdu(&[0x10, 0x08]);
-        let mut frame = bvlc_frame(0x0A, &npdu_apdu);
-        // Corrupt declared length to be one byte longer than actual.
-        let real_len = frame.len() as u16;
-        frame[2] = ((real_len + 1) >> 8) as u8;
-        frame[3] = ((real_len + 1) & 0xFF) as u8;
-        assert!(extract_apdu(&frame).is_none());
+        let mut bad_magic = bvlc_frame(0x0A, &npdu_apdu);
+        bad_magic[0] = 0x82;
+        let mut bad_len = bvlc_frame(0x0A, &npdu_apdu);
+        bad_len[3] += 1;
+
+        let invalid_frames = [
+            vec![],
+            vec![0x81, 0x0A, 0x00],                 // too short
+            bad_magic,                              // non-0x81 magic
+            bad_len,                                // length mismatch
+            bvlc_frame(0xFF, &npdu_apdu),           // unknown BVLC function
+            vec![0x81, 0x0A, 0x00, 0x04],           // empty after BVLC header
+            bvlc_frame(0x04, &[0u8; 6]),            // forwarded header with no NPDU
+            bvlc_frame(0x0A, &[0x01, 0x00]),        // NPDU with no APDU bytes
+            bvlc_frame(0x0A, &[0x99, 0xFF, 0x00]),  // invalid NPDU version
+        ];
+        for frame in invalid_frames {
+            assert!(extract_apdu(&frame).is_none(), "expected None for {frame:02X?}");
+        }
     }
 
     #[test]
-    fn extract_apdu_rejects_unknown_bvlc_function() {
-        let npdu_apdu = minimal_npdu_apdu(&[0x10, 0x08]);
-        let frame = bvlc_frame(0xFF, &npdu_apdu);
-        assert!(extract_apdu(&frame).is_none());
+    fn create_iam_response_encodes_decodable_iam_frame() {
+        let frame = create_iam_response(10101, "CH-001").unwrap();
+        let apdu_bytes = extract_apdu(&frame).expect("valid BVLC+NPDU");
+        let apdu = Apdu::decode(&apdu_bytes).expect("valid APDU");
+        match apdu {
+            Apdu::UnconfirmedRequest {
+                service_choice: UnconfirmedServiceChoice::IAm,
+                service_data,
+            } => {
+                let iam = IAmRequest::decode(&service_data).expect("valid I-Am");
+                assert_eq!(iam.device_identifier.instance, 10101);
+                assert_eq!(iam.max_apdu_length_accepted, MAX_APDU_LENGTH);
+                assert_eq!(u32::from(iam.vendor_identifier), VENDOR_ID);
+            }
+            other => panic!("unexpected APDU: {other:?}"),
+        }
     }
 
-    #[test]
-    fn extract_apdu_valid_0x0a_original_unicast() {
-        let apdu_bytes = &[0x10, 0x08]; // unconfirmed WhoIs-like marker
-        let npdu_apdu = minimal_npdu_apdu(apdu_bytes);
-        let frame = bvlc_frame(0x0A, &npdu_apdu);
-        let result = extract_apdu(&frame);
-        assert!(result.is_some(), "expected Some for valid 0x0A frame");
-        assert_eq!(result.unwrap(), apdu_bytes);
+    fn confirmed_frame(
+        invoke_id: u8,
+        service_choice: ConfirmedServiceChoice,
+        service_data: Vec<u8>,
+    ) -> Vec<u8> {
+        let apdu = Apdu::ConfirmedRequest {
+            segmented: false,
+            more_follows: false,
+            segmented_response_accepted: false,
+            max_segments: MaxSegments::Unspecified,
+            max_response_size: MaxApduSize::Up1476,
+            invoke_id,
+            sequence_number: None,
+            proposed_window_size: None,
+            service_choice,
+            service_data,
+        }
+        .encode();
+        wrap_unicast_npdu(&apdu).unwrap()
     }
 
-    #[test]
-    fn extract_apdu_valid_0x0b_original_broadcast() {
-        let apdu_bytes = &[0x10, 0x08];
-        let npdu_apdu = minimal_npdu_apdu(apdu_bytes);
-        let frame = bvlc_frame(0x0B, &npdu_apdu);
-        let result = extract_apdu(&frame);
-        assert!(result.is_some(), "expected Some for valid 0x0B frame");
-        assert_eq!(result.unwrap(), apdu_bytes);
-    }
+    #[tokio::test]
+    async fn handle_datagram_serves_whois_rp_rpm_and_errors_over_udp() {
+        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            size: PresetSize::Small,
+            include_plant: true,
+            include_ahus: false,
+            include_vavs: false,
+            include_meters: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let sim = Simulation::new(&cfg).unwrap();
+        let devices = build_device_registry(&sim.devices);
+        let target_dev = devices[0].device_id;
+        let sim_arc = Arc::new(Mutex::new(sim));
+        let metrics = Arc::new(AppMetrics::new());
+        let app_log = Some(Arc::new(AppLog::new()));
 
-    #[test]
-    fn extract_apdu_valid_0x04_forwarded_npdu() {
-        // 0x04 frames add a 6-byte address after BVLC: npdu_start = 10 (4+6)
-        let apdu_bytes = &[0x10, 0x08];
-        // Build inner payload: 6 dummy address bytes + NPDU + APDU
-        let mut inner = vec![0u8; 6]; // originating address placeholder
-        inner.extend_from_slice(&minimal_npdu_apdu(apdu_bytes));
-        let frame = bvlc_frame(0x04, &inner);
-        let result = extract_apdu(&frame);
-        assert!(result.is_some(), "expected Some for valid 0x04 frame");
-        assert_eq!(result.unwrap(), apdu_bytes);
-    }
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let mut recv_buf = [0u8; 2048];
 
-    #[test]
-    fn extract_apdu_rejects_truncated_npdu() {
-        // A frame where BVLC length is consistent but there is no payload after the BVLC header.
-        let frame = vec![0x81u8, 0x0A, 0x00, 0x04]; // length=4, nothing after header
-        assert!(extract_apdu(&frame).is_none());
-    }
+        // 1. Ranged Who-Is -> I-Am for single matched device
+        let mut whois_data = Vec::new();
+        WhoIsRequest::for_device(target_dev).encode(&mut whois_data).unwrap();
+        let mut whois_apdu = vec![0x10, UnconfirmedServiceChoice::WhoIs as u8];
+        whois_apdu.extend_from_slice(&whois_data);
+        let whois_frame = wrap_unicast_npdu(&whois_apdu).unwrap();
+        handle_datagram(&server_sock, &whois_frame, client_addr, &sim_arc, &devices, &metrics, &app_log).await;
+        let (n, _) = client_sock.recv_from(&mut recv_buf).await.unwrap();
+        assert!(matches!(
+            Apdu::decode(&extract_apdu(&recv_buf[..n]).unwrap()).unwrap(),
+            Apdu::UnconfirmedRequest { service_choice: UnconfirmedServiceChoice::IAm, .. }
+        ));
+        assert_eq!(metrics.who_is_count(), 1);
 
-    // --- Constants sanity checks ---
+        // 2. Confirmed ReadProperty -> ComplexAck
+        let mut rp_data = Vec::new();
+        ReadPropertyRequest::new(
+            ObjectIdentifier::new(ObjectType::Device, target_dev),
+            PropertyIdentifier::ObjectName,
+        )
+        .encode(&mut rp_data)
+        .unwrap();
+        let rp_frame = confirmed_frame(7, ConfirmedServiceChoice::ReadProperty, rp_data);
+        handle_datagram(&server_sock, &rp_frame, client_addr, &sim_arc, &devices, &metrics, &app_log).await;
+        let (n, _) = client_sock.recv_from(&mut recv_buf).await.unwrap();
+        let Apdu::ComplexAck { invoke_id: 7, service_choice: ConfirmedServiceChoice::ReadProperty, service_data, .. } =
+            Apdu::decode(&extract_apdu(&recv_buf[..n]).unwrap()).unwrap()
+        else {
+            panic!("expected ReadProperty ComplexAck");
+        };
+        assert_eq!(ReadPropertyResponse::decode(&service_data).unwrap().object_identifier.instance, target_dev);
+        assert_eq!(metrics.read_property_count(), 1);
 
-    #[test]
-    fn constants_have_expected_values() {
-        assert_eq!(VENDOR_ID, 260);
-        assert_eq!(MAX_APDU_LENGTH, 1476);
-    }
+        // 3. Confirmed ReadPropertyMultiple -> ComplexAck
+        let mut rpm_data = BytesMut::new();
+        ReadPropertyMultipleRequest {
+            list_of_read_access_specs: vec![ReadAccessSpecification {
+                object_identifier: bacnet_types::primitives::ObjectIdentifier::new(
+                    bacnet_types::enums::ObjectType::DEVICE,
+                    target_dev,
+                )
+                .unwrap(),
+                list_of_property_references: vec![PropertyReference {
+                    property_identifier: bacnet_types::enums::PropertyIdentifier::OBJECT_NAME,
+                    property_array_index: None,
+                }],
+            }],
+        }
+        .encode(&mut rpm_data);
+        let rpm_frame = confirmed_frame(8, ConfirmedServiceChoice::ReadPropertyMultiple, rpm_data.to_vec());
+        handle_datagram(&server_sock, &rpm_frame, client_addr, &sim_arc, &devices, &metrics, &app_log).await;
+        let (n, _) = client_sock.recv_from(&mut recv_buf).await.unwrap();
+        let Apdu::ComplexAck { invoke_id: 8, service_choice: ConfirmedServiceChoice::ReadPropertyMultiple, service_data, .. } =
+            Apdu::decode(&extract_apdu(&recv_buf[..n]).unwrap()).unwrap()
+        else {
+            panic!("expected RPM ComplexAck");
+        };
+        assert_eq!(ReadPropertyMultipleACK::decode(&service_data).unwrap().list_of_read_access_results.len(), 1);
+        assert_eq!(metrics.read_property_multiple_count(), 1);
 
-    // --- wrap_unicast_npdu ---
+        // 4. Unsupported confirmed service -> Error PDU
+        let unsupported_frame = confirmed_frame(9, ConfirmedServiceChoice::WriteProperty, vec![]);
+        handle_datagram(&server_sock, &unsupported_frame, client_addr, &sim_arc, &devices, &metrics, &app_log).await;
+        let (n, _) = client_sock.recv_from(&mut recv_buf).await.unwrap();
+        assert!(matches!(
+            Apdu::decode(&extract_apdu(&recv_buf[..n]).unwrap()).unwrap(),
+            Apdu::Error { invoke_id: 9, service_choice: ConfirmedServiceChoice::WriteProperty, error_class: 0, error_code: 31 }
+        ));
 
-    #[test]
-    fn wrap_unicast_npdu_produces_valid_bvlc_frame() {
-        let apdu = vec![0x10, 0x08];
-        let frame = wrap_unicast_npdu(&apdu).expect("wrap should succeed");
-        // Leading byte must be 0x81
-        assert_eq!(frame[0], 0x81);
-        // BVLC function 0x0A = Original-Unicast-NPDU
-        assert_eq!(frame[1], 0x0A);
-        // Declared length matches actual
-        let declared_len = ((frame[2] as u16) << 8) | frame[3] as u16;
-        assert_eq!(declared_len as usize, frame.len());
+        // 5. Invalid frames are silently ignored
+        handle_datagram(&server_sock, &[0x00, 0x01], client_addr, &sim_arc, &devices, &metrics, &app_log).await;
+        assert!(app_log.as_ref().unwrap().lines().len() >= 2);
     }
 }

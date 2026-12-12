@@ -149,185 +149,118 @@ mod tests {
     use crate::config::{DeviceSpec, PointSpec};
     use crate::simulation::profiles::ProfileSpec;
 
-    // --- object_type_from_str ---
-
     #[test]
-    fn object_type_from_str_known_values() {
-        use bacnet_rs::object::ObjectType;
-        assert_eq!(
-            object_type_from_str("analog_input"),
-            Some(ObjectType::AnalogInput)
-        );
-        assert_eq!(
-            object_type_from_str("analog_output"),
-            Some(ObjectType::AnalogOutput)
-        );
-        assert_eq!(
-            object_type_from_str("analog_value"),
-            Some(ObjectType::AnalogValue)
-        );
-        assert_eq!(
-            object_type_from_str("binary_input"),
-            Some(ObjectType::BinaryInput)
-        );
-        assert_eq!(
-            object_type_from_str("binary_output"),
-            Some(ObjectType::BinaryOutput)
-        );
-        assert_eq!(
-            object_type_from_str("binary_value"),
-            Some(ObjectType::BinaryValue)
-        );
-        assert_eq!(
-            object_type_from_str("multi_state_input"),
-            Some(ObjectType::MultiStateInput)
-        );
-        assert_eq!(
-            object_type_from_str("multi_state_output"),
-            Some(ObjectType::MultiStateOutput)
-        );
-        assert_eq!(
-            object_type_from_str("multi_state_value"),
-            Some(ObjectType::MultiStateValue)
-        );
+    fn object_type_from_str_parses_known_trimmed_case_insensitive_and_rejects_unknown() {
+        let cases = [
+            ("analog_input", Some(ObjectType::AnalogInput)),
+            ("analog_output", Some(ObjectType::AnalogOutput)),
+            ("analog_value", Some(ObjectType::AnalogValue)),
+            ("binary_input", Some(ObjectType::BinaryInput)),
+            ("binary_output", Some(ObjectType::BinaryOutput)),
+            ("binary_value", Some(ObjectType::BinaryValue)),
+            ("multi_state_input", Some(ObjectType::MultiStateInput)),
+            ("multi_state_output", Some(ObjectType::MultiStateOutput)),
+            ("multi_state_value", Some(ObjectType::MultiStateValue)),
+            ("  ANALOG_INPUT  ", Some(ObjectType::AnalogInput)),
+            ("Analog_Input", Some(ObjectType::AnalogInput)),
+            ("unknown_type", None),
+            ("", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(object_type_from_str(input), expected, "input: {input:?}");
+        }
     }
 
     #[test]
-    fn object_type_from_str_case_insensitive() {
-        use bacnet_rs::object::ObjectType;
-        assert_eq!(
-            object_type_from_str("ANALOG_INPUT"),
-            Some(ObjectType::AnalogInput)
-        );
-        assert_eq!(
-            object_type_from_str("Analog_Input"),
-            Some(ObjectType::AnalogInput)
-        );
+    fn units_from_str_maps_known_units_and_defaults_to_no_units() {
+        let cases = [
+            (Some("degrees_celsius"), 62),
+            (Some("  DEGREES_CELSIUS "), 62),
+            (Some("degrees_fahrenheit"), 64),
+            (Some("degrees_kelvin"), 63),
+            (Some("percent"), 98),
+            (Some("percent_relative_humidity"), 29),
+            (Some("parts_per_million"), 96),
+            (Some("parts_per_billion"), 97),
+            (Some("Watts"), 47),
+            (Some("kilowatts"), 48),
+            (Some("kilovolt_amperes"), 49),
+            (Some("kilovolt_amperes_reactive"), 52),
+            (Some("watt_hours"), 18),
+            (Some("kilowatt_hours"), 19),
+            (Some("volts"), 5),
+            (Some("amperes"), 3),
+            (Some("hertz"), 27),
+            (Some("pascals"), 53),
+            (Some("kilopascals"), 54),
+            (Some("bar"), 55),
+            (Some("cubic_feet_per_minute"), 84),
+            (Some("liters_per_second"), 87),
+            (Some("cubic_meters_per_hour"), 135),
+            (Some("cubic_meters"), 80),
+            (Some("liters"), 82),
+            (Some("meters_per_second"), 74),
+            (Some("minutes"), 72),
+            (Some("hours"), 71),
+            (Some("seconds"), 73),
+            (Some("no_units"), 95),
+            (Some("flux_capacitors"), 95),
+            (Some(""), 95),
+            (None, 95),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(units_from_str(input), expected, "input: {input:?}");
+        }
     }
 
     #[test]
-    fn object_type_from_str_trims_whitespace() {
-        use bacnet_rs::object::ObjectType;
-        assert_eq!(
-            object_type_from_str("  analog_input  "),
-            Some(ObjectType::AnalogInput)
-        );
-    }
+    fn simulated_point_converts_present_value_and_filters_unknown_types() {
+        let cases = [
+            (
+                "analog_input",
+                ProfileSpec::Constant { value: 22.5 },
+                PropertyValue::Real(22.5),
+            ),
+            (
+                "binary_value",
+                ProfileSpec::ConstantBool { value: true },
+                PropertyValue::Boolean(true),
+            ),
+            (
+                "multi_state_value",
+                ProfileSpec::ConstantState { value: 2 },
+                PropertyValue::Unsigned(2),
+            ),
+        ];
+        for (object_type, profile, expected) in cases {
+            let point = SimulatedPoint::from_spec(&PointSpec {
+                label: "p".into(),
+                object_type: object_type.into(),
+                units: None,
+                instance: 1,
+                profile,
+            })
+            .unwrap();
+            assert_eq!(point.present_value_property(), expected);
+        }
 
-    #[test]
-    fn object_type_from_str_unknown_returns_none() {
-        assert_eq!(object_type_from_str("unknown_type"), None);
-        assert_eq!(object_type_from_str(""), None);
-    }
-
-    // --- units_from_str ---
-
-    #[test]
-    fn units_from_str_known_values() {
-        assert_eq!(units_from_str(Some("degrees_celsius")), 62);
-        assert_eq!(units_from_str(Some("degrees_fahrenheit")), 64);
-        assert_eq!(units_from_str(Some("degrees_kelvin")), 63);
-        assert_eq!(units_from_str(Some("percent")), 98);
-        assert_eq!(units_from_str(Some("percent_relative_humidity")), 29);
-        assert_eq!(units_from_str(Some("parts_per_million")), 96);
-        assert_eq!(units_from_str(Some("watts")), 47);
-        assert_eq!(units_from_str(Some("kilowatts")), 48);
-        assert_eq!(units_from_str(Some("kilowatt_hours")), 19);
-        assert_eq!(units_from_str(Some("volts")), 5);
-        assert_eq!(units_from_str(Some("amperes")), 3);
-    }
-
-    #[test]
-    fn units_from_str_none_returns_no_units() {
-        assert_eq!(units_from_str(None), 95);
-    }
-
-    #[test]
-    fn units_from_str_explicit_no_units() {
-        assert_eq!(units_from_str(Some("no_units")), 95);
-    }
-
-    #[test]
-    fn units_from_str_unknown_falls_back_to_no_units() {
-        assert_eq!(units_from_str(Some("flux_capacitors")), 95);
-        assert_eq!(units_from_str(Some("")), 95);
-    }
-
-    #[test]
-    fn units_from_str_case_insensitive() {
-        assert_eq!(units_from_str(Some("DEGREES_CELSIUS")), 62);
-        assert_eq!(units_from_str(Some("Watts")), 47);
-    }
-
-    // --- SimulatedPoint::present_value_property ---
-
-    #[test]
-    fn present_value_property_real() {
-        use bacnet_rs::property::PropertyValue;
-        let spec = PointSpec {
-            label: "temp".into(),
-            object_type: "analog_input".into(),
+        let invalid = PointSpec {
+            label: "bad".into(),
+            object_type: "not_a_bacnet_type".into(),
             units: None,
-            instance: 1,
-            profile: ProfileSpec::Constant { value: 22.5 },
+            instance: 9,
+            profile: ProfileSpec::Constant { value: 0.0 },
         };
-        let point = SimulatedPoint::from_spec(&spec).unwrap();
-        assert!(matches!(
-            point.present_value_property(),
-            PropertyValue::Real(_)
-        ));
+        assert!(SimulatedPoint::from_spec(&invalid).is_none());
     }
 
     #[test]
-    fn present_value_property_boolean() {
-        use bacnet_rs::property::PropertyValue;
-        let spec = PointSpec {
-            label: "occ".into(),
-            object_type: "binary_value".into(),
-            units: None,
-            instance: 1,
-            profile: ProfileSpec::ConstantBool { value: true },
-        };
-        let point = SimulatedPoint::from_spec(&spec).unwrap();
-        assert!(matches!(
-            point.present_value_property(),
-            PropertyValue::Boolean(_)
-        ));
-    }
-
-    #[test]
-    fn present_value_property_unsigned() {
-        use bacnet_rs::property::PropertyValue;
-        let spec = PointSpec {
-            label: "mode".into(),
-            object_type: "multi_state_value".into(),
-            units: None,
-            instance: 1,
-            profile: ProfileSpec::ConstantState { value: 2 },
-        };
-        let point = SimulatedPoint::from_spec(&spec).unwrap();
-        assert!(matches!(
-            point.present_value_property(),
-            PropertyValue::Unsigned(2)
-        ));
-    }
-
-    // --- SimulatedDevice::tick, sibling pre-seeding ---
-
-    #[test]
-    fn simulated_device_tick_preseeds_siblings_for_derived_constant() {
+    fn simulated_device_tick_preseeds_siblings_regardless_of_point_order() {
+        // Place DerivedConstant before its source so pre-seeding is required on the first tick.
         let spec = DeviceSpec {
             device_id: 5001,
             name: "AHU".into(),
             points: vec![
-                PointSpec {
-                    label: "power".into(),
-                    object_type: "analog_value".into(),
-                    units: None,
-                    instance: 1,
-                    profile: ProfileSpec::Constant { value: 100.0 },
-                },
-                // DerivedConstant copies whatever "power" is at the start of the tick.
                 PointSpec {
                     label: "power_copy".into(),
                     object_type: "analog_value".into(),
@@ -337,18 +270,28 @@ mod tests {
                         from: "power".into(),
                     },
                 },
+                PointSpec {
+                    label: "power".into(),
+                    object_type: "analog_value".into(),
+                    units: None,
+                    instance: 1,
+                    profile: ProfileSpec::Constant { value: 100.0 },
+                },
+                PointSpec {
+                    label: "ignored".into(),
+                    object_type: "invalid_type".into(),
+                    units: None,
+                    instance: 3,
+                    profile: ProfileSpec::Constant { value: 1.0 },
+                },
             ],
         };
         let mut device = SimulatedDevice::from_spec(&spec);
+        assert_eq!(device.points.len(), 2);
         device.tick(1.0, 0.0, 0.0, 25.0);
 
-        let copy = device
-            .find_point(bacnet_rs::object::ObjectType::AnalogValue, 2)
-            .unwrap();
-        let v = copy.value.as_f32().unwrap();
-        assert!(
-            (v - 100.0).abs() < 1e-3,
-            "derived copy should equal power=100.0, got {v}"
-        );
+        let copy = device.find_point(ObjectType::AnalogValue, 2).unwrap();
+        assert_eq!(copy.value, PointValue::Real(100.0));
+        assert!(device.find_point(ObjectType::AnalogValue, 99).is_none());
     }
 }

@@ -51,3 +51,31 @@ impl Simulation {
         Some(point.present_value_property())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::minimal::{MinimalConfigOptions, PresetSize};
+
+    #[test]
+    fn simulation_update_and_present_value_lookup() {
+        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            size: PresetSize::Small,
+            include_plant: true,
+            include_ahus: false,
+            include_vavs: false,
+            include_meters: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut sim = Simulation::new(&cfg).unwrap();
+        assert!(sim.total_points() > 0);
+        sim.update(1.0);
+
+        let dev = &sim.devices[0];
+        let pt = &dev.points[0];
+        assert!(sim.present_value(dev.device_id, pt.object_type, pt.instance).is_some());
+        assert!(sim.present_value(999_999, pt.object_type, pt.instance).is_none());
+        assert!(sim.present_value(dev.device_id, pt.object_type, 999_999).is_none());
+    }
+}

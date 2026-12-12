@@ -356,243 +356,141 @@ impl ProfileState {
 mod tests {
     use super::*;
 
-    fn ctx<'a>(dt: f32, occ: f32, ot: f32, siblings: &'a HashMap<String, f32>) -> TickCtx<'a> {
-        TickCtx {
-            dt,
-            now_secs: 0.0,
-            occupancy: occ,
-            outside_temp: ot,
-            siblings,
+    fn ctx<'a>(dt: f32, now_secs: f64, occupancy: f32, outside_temp: f32, siblings: &'a HashMap<String, f32>) -> TickCtx<'a> {
+        TickCtx { dt, now_secs, occupancy, outside_temp, siblings }
+    }
+
+    #[test]
+    fn point_value_as_f32_and_constant_profiles() {
+        assert_eq!(PointValue::Real(2.5).as_f32(), Some(2.5));
+        assert_eq!(PointValue::Boolean(true).as_f32(), Some(1.0));
+        assert_eq!(PointValue::Boolean(false).as_f32(), Some(0.0));
+        assert_eq!(PointValue::Unsigned(7).as_f32(), Some(7.0));
+
+        let siblings = HashMap::new();
+        let c = ctx(1.0, 0.0, 0.0, 25.0, &siblings);
+        for (spec, expected) in [
+            (ProfileSpec::Constant { value: 42.0 }, PointValue::Real(42.0)),
+            (ProfileSpec::ConstantBool { value: true }, PointValue::Boolean(true)),
+            (ProfileSpec::ConstantBool { value: false }, PointValue::Boolean(false)),
+            (ProfileSpec::ConstantState { value: 7 }, PointValue::Unsigned(7)),
+        ] {
+            let mut state = ProfileState::from_spec(&spec);
+            assert_eq!(state.initial_value(), expected);
+            assert_eq!(state.tick(&c), expected);
         }
     }
 
     #[test]
-    fn constant_returns_value() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::Constant { value: 42.0 });
+    fn occupancy_linked_and_binary_schedule_respond_to_occupancy() {
         let siblings = HashMap::new();
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Real(42.0)
-        );
+        let mut occ = ProfileState::from_spec(&ProfileSpec::OccupancyLinked { base: 10.0, peak_delta: 100.0, noise: 0.0 });
+        assert_eq!(occ.initial_value(), PointValue::Real(10.0));
+        assert!((occ.tick(&ctx(1.0, 0.0, 1.0, 25.0, &siblings)).as_f32().unwrap() - 110.0).abs() < 1e-3);
+        assert!((occ.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)).as_f32().unwrap() - 10.0).abs() < 1e-3);
+
+        let mut noisy = ProfileState::from_spec(&ProfileSpec::OccupancyLinked { base: 10.0, peak_delta: 0.0, noise: 2.0 });
+        for _ in 0..20 {
+            let v = noisy.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
+            assert!((8.0..=12.0).contains(&v), "noisy value out of band: {v}");
+        }
+
+        let mut bin = ProfileState::from_spec(&ProfileSpec::BinarySchedule { on_when_occupancy_gt: 0.1 });
+        assert_eq!(bin.initial_value(), PointValue::Boolean(false));
+        assert_eq!(bin.tick(&ctx(1.0, 0.0, 0.1, 25.0, &siblings)), PointValue::Boolean(false));
+        assert_eq!(bin.tick(&ctx(1.0, 0.0, 0.5, 25.0, &siblings)), PointValue::Boolean(true));
     }
 
     #[test]
-    fn occupancy_linked_scales_with_occupancy() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::OccupancyLinked {
-            base: 10.0,
-            peak_delta: 100.0,
-            noise: 0.0,
-        });
+    fn temp_control_converges_with_outside_and_occupancy_influence() {
         let siblings = HashMap::new();
-        let v = s.tick(&ctx(1.0, 1.0, 25.0, &siblings)).as_f32().unwrap();
-        assert!((v - 110.0).abs() < 1e-3);
-        let v0 = s.tick(&ctx(1.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
-        assert!((v0 - 10.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn temp_control_converges_to_setpoint() {
         let mut s = ProfileState::from_spec(&ProfileSpec::TempControl {
             setpoint: 22.0,
             gain: 0.5,
-            outside_influence: 0.0,
+            outside_influence: 0.2,
             noise: 0.0,
             initial: Some(30.0),
         });
+        assert_eq!(s.initial_value(), PointValue::Real(30.0));
+        // Target = 22.0 + 0.2 * (32.0 - 22.0) + 1.0 * 0.5 = 24.5
+        let mut last = 0.0;
+        for _ in 0..30 {
+            last = s.tick(&ctx(1.0, 0.0, 1.0, 32.0, &siblings)).as_f32().unwrap();
+        }
+        assert!((last - 24.5).abs() < 1e-3, "got {last}");
+
+        let default_init = ProfileState::from_spec(&ProfileSpec::TempControl {
+            setpoint: 21.0, gain: 0.1, outside_influence: 0.0, noise: 0.0, initial: None,
+        });
+        assert_eq!(default_init.initial_value(), PointValue::Real(21.0));
+    }
+
+    #[test]
+    fn random_walk_clamps_initial_and_steps_to_bounds() {
         let siblings = HashMap::new();
+        let mut s = ProfileState::from_spec(&ProfileSpec::RandomWalk { base: 150.0, step: 10.0, min: 0.0, max: 100.0 });
+        assert_eq!(s.initial_value(), PointValue::Real(100.0));
         for _ in 0..200 {
-            s.tick(&ctx(1.0, 0.0, 22.0, &siblings));
-        }
-        if let ProfileState::TempControl { current, .. } = &s {
-            assert!((current - 22.0).abs() < 0.5);
-        } else {
-            panic!("wrong state");
+            let v = s.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
+            assert!((0.0..=100.0).contains(&v), "out of bounds: {v}");
         }
     }
 
     #[test]
-    fn random_walk_stays_in_bounds() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::RandomWalk {
-            base: 50.0,
-            step: 10.0,
-            min: 0.0,
-            max: 100.0,
-        });
-        let siblings = HashMap::new();
-        for _ in 0..500 {
-            let v = s.tick(&ctx(1.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
-            assert!(v >= 0.0 && v <= 100.0);
-        }
-    }
-
-    #[test]
-    fn binary_schedule_threshold() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::BinarySchedule {
-            on_when_occupancy_gt: 0.1,
-        });
-        let siblings = HashMap::new();
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Boolean(false)
-        );
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.5, 25.0, &siblings)),
-            PointValue::Boolean(true)
-        );
-    }
-
-    #[test]
-    fn integrator_accumulates_from_sibling() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::Integrator {
+    fn integrator_and_derived_constant_read_siblings_or_default_zero() {
+        let mut integ = ProfileState::from_spec(&ProfileSpec::Integrator {
             rate_source: "power".into(),
             scale: 1.0 / 3600.0,
         });
-        let mut siblings = HashMap::new();
-        siblings.insert("power".to_string(), 3600.0);
+        let empty = HashMap::new();
+        assert_eq!(integ.initial_value(), PointValue::Real(0.0));
+        assert_eq!(integ.tick(&ctx(1.0, 0.0, 0.0, 25.0, &empty)), PointValue::Real(0.0));
+
+        let mut siblings = HashMap::from([("power".to_string(), 3600.0f32)]);
+        let mut acc = 0.0;
         for _ in 0..10 {
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings));
+            acc = integ.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
         }
-        if let ProfileState::Integrator { accumulator, .. } = &s {
-            assert!((accumulator - 10.0).abs() < 0.01);
-        } else {
-            panic!("wrong state");
+        assert!((acc - 10.0).abs() < 1e-3);
+
+        let mut derived = ProfileState::from_spec(&ProfileSpec::DerivedConstant { from: "co2".into() });
+        assert_eq!(derived.initial_value(), PointValue::Real(0.0));
+        assert_eq!(derived.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)), PointValue::Real(0.0));
+        siblings.insert("co2".to_string(), 450.0);
+        assert_eq!(derived.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)), PointValue::Real(450.0));
+    }
+
+    #[test]
+    fn multi_state_cycles_wraps_and_handles_empty_states() {
+        let siblings = HashMap::new();
+        let mut s = ProfileState::from_spec(&ProfileSpec::MultiState { states: vec![1, 2, 3], change_every_secs: 2.0 });
+        assert_eq!(s.initial_value(), PointValue::Unsigned(1));
+        for exp in [1, 2, 2, 3, 3, 1] {
+            assert_eq!(s.tick(&ctx(1.0, 0.0, 0.0, 25.0, &siblings)), PointValue::Unsigned(exp));
         }
+
+        let mut empty = ProfileState::from_spec(&ProfileSpec::MultiState { states: vec![], change_every_secs: 1.0 });
+        assert_eq!(empty.initial_value(), PointValue::Unsigned(1));
+        assert_eq!(empty.tick(&ctx(2.0, 0.0, 0.0, 25.0, &siblings)), PointValue::Unsigned(1));
     }
 
     #[test]
-    fn multi_state_cycles() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::MultiState {
-            states: vec![1, 2, 3],
-            change_every_secs: 2.0,
-        });
+    fn ramp_and_sine_follow_period_and_phase() {
         let siblings = HashMap::new();
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Unsigned(1)
-        );
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Unsigned(2)
-        );
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Unsigned(2)
-        );
-        assert_eq!(
-            s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Unsigned(3)
-        );
-    }
-
-    #[test]
-    fn constant_bool_returns_fixed_boolean() {
-        let mut s_true = ProfileState::from_spec(&ProfileSpec::ConstantBool { value: true });
-        let mut s_false = ProfileState::from_spec(&ProfileSpec::ConstantBool { value: false });
-        let siblings = HashMap::new();
-        assert_eq!(
-            s_true.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Boolean(true)
-        );
-        assert_eq!(
-            s_false.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-            PointValue::Boolean(false)
-        );
-    }
-
-    #[test]
-    fn constant_state_returns_fixed_unsigned() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::ConstantState { value: 7 });
-        let siblings = HashMap::new();
-        for _ in 0..5 {
-            assert_eq!(
-                s.tick(&ctx(1.0, 0.0, 25.0, &siblings)),
-                PointValue::Unsigned(7)
-            );
+        let mut ramp = ProfileState::from_spec(&ProfileSpec::Ramp { start: 10.0, end: 20.0, period_secs: 10.0 });
+        assert_eq!(ramp.initial_value(), PointValue::Real(10.0));
+        for (now, exp) in [(0.0, 10.0), (5.0, 15.0), (10.0, 10.0), (15.0, 15.0)] {
+            let v = ramp.tick(&ctx(1.0, now, 0.0, 25.0, &siblings)).as_f32().unwrap();
+            assert!((v - exp).abs() < 1e-3, "ramp t={now}: got {v}, expected {exp}");
         }
-    }
 
-    #[test]
-    fn ramp_interpolates_from_start_to_end_across_period() {
-        let start = 0.0f32;
-        let end = 100.0f32;
-        let period = 100.0f32;
-        let mut s = ProfileState::from_spec(&ProfileSpec::Ramp {
-            start,
-            end,
-            period_secs: period,
+        let mut sine = ProfileState::from_spec(&ProfileSpec::Sine {
+            base: 10.0, amplitude: 5.0, period_secs: 100.0, phase_secs: 25.0,
         });
-        let siblings = HashMap::new();
-
-        // At t=0, frac=0.0 → value should equal start
-        let mut c = ctx(1.0, 0.0, 25.0, &siblings);
-        c.now_secs = 0.0;
-        let v0 = s.tick(&c).as_f32().unwrap();
-        assert!((v0 - start).abs() < 1e-3, "at t=0: {v0}");
-
-        // At t=50 (half period), frac=0.5 → value should be midpoint
-        c.now_secs = 50.0;
-        let v50 = s.tick(&c).as_f32().unwrap();
-        assert!((v50 - 50.0).abs() < 1e-3, "at t=50: {v50}");
-
-        // At t=100 (exactly one period), frac wraps to 0 → value equals start again
-        c.now_secs = 100.0;
-        let v100 = s.tick(&c).as_f32().unwrap();
-        assert!((v100 - start).abs() < 1e-3, "at t=100 (wrap): {v100}");
-    }
-
-    #[test]
-    fn ramp_wraps_at_period_boundary() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::Ramp {
-            start: 10.0,
-            end: 20.0,
-            period_secs: 10.0,
-        });
-        let siblings = HashMap::new();
-        // t=15 → t mod 10 = 5, frac = 0.5 → value = 10 + 0.5 * 10 = 15
-        let mut c = ctx(1.0, 0.0, 25.0, &siblings);
-        c.now_secs = 15.0;
-        let v = s.tick(&c).as_f32().unwrap();
-        assert!((v - 15.0).abs() < 1e-3, "wrapping ramp at t=15: {v}");
-    }
-
-    #[test]
-    fn derived_constant_reads_from_sibling() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::DerivedConstant { from: "co2".into() });
-        let mut siblings = HashMap::new();
-        siblings.insert("co2".to_string(), 450.0f32);
-        let v = s.tick(&ctx(1.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
-        assert!((v - 450.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn derived_constant_falls_back_to_zero_when_sibling_missing() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::DerivedConstant {
-            from: "missing".into(),
-        });
-        let siblings = HashMap::new();
-        let v = s.tick(&ctx(1.0, 0.0, 25.0, &siblings)).as_f32().unwrap();
-        assert!((v - 0.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn sine_oscillates_around_base() {
-        let mut s = ProfileState::from_spec(&ProfileSpec::Sine {
-            base: 10.0,
-            amplitude: 5.0,
-            period_secs: 100.0,
-            phase_secs: 0.0,
-        });
-        let siblings = HashMap::new();
-        let mut max = f32::MIN;
-        let mut min = f32::MAX;
-        for i in 0..100 {
-            let mut c = ctx(1.0, 0.0, 25.0, &siblings);
-            c.now_secs = i as f64;
-            let v = s.tick(&c).as_f32().unwrap();
-            max = max.max(v);
-            min = min.min(v);
+        assert_eq!(sine.initial_value(), PointValue::Real(10.0));
+        for (now, exp) in [(0.0, 15.0), (25.0, 10.0), (50.0, 5.0)] {
+            let v = sine.tick(&ctx(1.0, now, 0.0, 25.0, &siblings)).as_f32().unwrap();
+            assert!((v - exp).abs() < 1e-3, "sine t={now}: got {v}, expected {exp}");
         }
-        assert!(max > 13.0 && max <= 15.5);
-        assert!(min < 7.0 && min >= 4.5);
     }
 }

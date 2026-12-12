@@ -16,14 +16,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_ranged_whois_from_bacnet_services_layout() {
+    fn decode_whois_handles_ranged_empty_and_malformed_payloads() {
         let request = WhoIsRequest::for_device(1001);
         let mut encoded = Vec::new();
         request.encode(&mut encoded).unwrap();
         let decoded = decode_whois(&encoded);
         assert_eq!(decoded.device_instance_range_low_limit, Some(1001));
         assert_eq!(decoded.device_instance_range_high_limit, Some(1001));
-        assert!(decoded.matches(1001));
-        assert!(!decoded.matches(1002));
+        assert!(decoded.matches(1001) && !decoded.matches(1002));
+
+        for raw in [&[][..], &[0xFF, 0xFF, 0xFF][..]] {
+            let unbounded = decode_whois(raw);
+            assert_eq!(unbounded.device_instance_range_low_limit, None);
+            assert_eq!(unbounded.device_instance_range_high_limit, None);
+            assert!(unbounded.matches(1001));
+        }
     }
 }
