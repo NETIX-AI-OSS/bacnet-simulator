@@ -77,3 +77,88 @@ fn types_to_rs_object_id(identifier: ObjectIdentifier) -> bacnet_rs::object::Obj
 fn types_to_rs_property(identifier: PropertyIdentifier) -> bacnet_rs::object::PropertyIdentifier {
     bacnet_rs::object::PropertyIdentifier::from(identifier.to_raw())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bacnet_services::common::PropertyReference;
+    use bacnet_services::rpm::ReadAccessSpecification;
+    use bacnet_types::enums::ObjectType;
+
+    use crate::config::minimal::{MinimalConfigOptions, PresetSize};
+    use crate::config::SimulatorConfig;
+    use crate::simulation::registry::build_device_registry;
+
+    fn make_sim() -> (Simulation, Vec<DeviceEntry>) {
+        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            size: PresetSize::Small,
+            include_plant: true,
+            include_ahus: false,
+            include_vavs: false,
+            include_meters: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let sim = Simulation::new(&cfg).unwrap();
+        let registry = build_device_registry(&sim.devices);
+        (sim, registry)
+    }
+
+    fn prop_ref(property_identifier: PropertyIdentifier, property_array_index: Option<u32>) -> PropertyReference {
+        PropertyReference { property_identifier, property_array_index }
+    }
+
+    fn encode_rpm(specs: Vec<ReadAccessSpecification>) -> BytesMut {
+        let mut buf = BytesMut::new();
+        ReadPropertyMultipleRequest { list_of_read_access_specs: specs }.encode(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn handle_rpm_returns_mixed_values_and_per_property_errors() {
+        let (sim, registry) = make_sim();
+        let dev = &registry[0];
+        let pt = &dev.points[0];
+        let req_buf = encode_rpm(vec![
+            ReadAccessSpecification {
+                object_identifier: ObjectIdentifier::new(ObjectType::DEVICE, dev.device_id).unwrap(),
+                list_of_property_references: vec![
+                    prop_ref(PropertyIdentifier::OBJECT_NAME, None),
+                    prop_ref(PropertyIdentifier::OBJECT_LIST, Some(0)),
+                    prop_ref(PropertyIdentifier::from_raw(9999), None),
+                ],
+            },
+            ReadAccessSpecification {
+                object_identifier: ObjectIdentifier::new(
+                    ObjectType::from_raw(u32::from(pt.object_type)),
+                    pt.instance,
+                )
+                .unwrap(),
+                list_of_property_references: vec![prop_ref(PropertyIdentifier::PRESENT_VALUE, None)],
+            },
+        ]);
+
+        let ack_bytes = handle_read_property_multiple(&req_buf, &registry, &sim).expect("RPM ACK");
+        let ack = ReadPropertyMultipleACK::decode(&ack_bytes).expect("decode RPM ACK");
+        assert_eq!(ack.list_of_read_access_results.len(), 2);
+
+        let dev_results = &ack.list_of_read_access_results[0].list_of_results;
+        assert!(dev_results[0].property_value.is_some() && dev_results[0].error.is_none());
+        assert!(dev_results[1].property_value.is_some() && dev_results[1].error.is_none());
+        assert_eq!(dev_results[2].error, Some((ErrorClass::OBJECT, ErrorCode::UNKNOWN_PROPERTY)));
+        assert!(ack.list_of_read_access_results[1].list_of_results[0].property_value.is_some());
+    }
+
+    #[test]
+    fn handle_rpm_rejects_malformed_and_oversized_responses() {
+        let (sim, registry) = make_sim();
+        assert!(handle_read_property_multiple(&[0xFF, 0xFE], &registry, &sim).is_none());
+
+        // Repeat enough property references to exceed the 1400-byte single-segment cap.
+        let req_buf = encode_rpm(vec![ReadAccessSpecification {
+            object_identifier: ObjectIdentifier::new(ObjectType::DEVICE, registry[0].device_id).unwrap(),
+            list_of_property_references: vec![prop_ref(PropertyIdentifier::OBJECT_NAME, None); 150],
+        }]);
+        assert!(handle_read_property_multiple(&req_buf, &registry, &sim).is_none());
+    }
+}
