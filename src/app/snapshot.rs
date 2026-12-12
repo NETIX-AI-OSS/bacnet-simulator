@@ -112,29 +112,56 @@ pub async fn build_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
 
+    use crate::config::minimal::{MinimalConfigOptions, PresetSize};
     use crate::config::SimulatorConfig;
-    use crate::simulation::Simulation;
+    use crate::simulation::profiles::PointValue;
 
     #[tokio::test]
-    async fn snapshot_from_simulation() {
-        let cfg = SimulatorConfig::load_default_embedded().unwrap();
-        let building_name = cfg.building.name.clone();
+    async fn snapshot_and_device_points_reflect_simulation_and_metrics() {
+        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            building_name: "Demo Tower".into(),
+            size: PresetSize::Small,
+            include_plant: true,
+            include_ahus: false,
+            include_vavs: false,
+            include_meters: false,
+            ..Default::default()
+        })
+        .unwrap();
         let sim = Simulation::new(&cfg).unwrap();
+        let first_id = sim.devices[0].device_id;
+        let expected_devices = sim.devices.len();
+        let expected_points = sim.total_points();
+
+        let rows = device_points(&sim, first_id);
+        assert_eq!(rows.len(), sim.devices[0].points.len());
+        assert!(device_points(&sim, 999_999).is_empty());
+
+        assert_eq!(format_point_value(&PointValue::Real(21.5)), "21.50");
+        assert_eq!(format_point_value(&PointValue::Boolean(true)), "true");
+        assert_eq!(format_point_value(&PointValue::Unsigned(3)), "3");
+
         let sim_arc = Arc::new(Mutex::new(sim));
         let meta = AppMeta {
-            building_name: building_name.clone(),
+            building_name: "Demo Tower".into(),
             config_path: PathBuf::from("config.yaml"),
             port: 47808,
             started_at: Instant::now(),
         };
         let metrics = Arc::new(AppMetrics::new());
         metrics.set_listening(true);
-        let snap = build_snapshot(&meta, &sim_arc, &metrics, vec![]).await;
-        assert_eq!(snap.building_name, building_name);
-        assert!(snap.device_count > 0);
-        assert!(snap.point_count > 0);
+        metrics.record_who_is(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47808));
+
+        let snap = build_snapshot(&meta, &sim_arc, &metrics, vec!["started".into()]).await;
+        assert_eq!(snap.building_name, "Demo Tower");
+        assert_eq!(snap.device_count, expected_devices);
+        assert_eq!(snap.point_count, expected_points);
         assert!(snap.listening);
+        assert_eq!(snap.who_is, 1);
+        assert_eq!(snap.last_client.as_deref(), Some("127.0.0.1:47808"));
+        assert_eq!(snap.log_lines, vec!["started"]);
     }
 }

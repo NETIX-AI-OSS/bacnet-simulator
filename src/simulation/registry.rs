@@ -71,17 +71,17 @@ mod tests {
     use crate::simulation::profiles::ProfileSpec;
 
     #[test]
-    fn registry_preserves_unique_object_ids() {
+    fn registry_sorts_points_handles_bounds_and_finds_entries() {
         let dev = DeviceSpec {
             device_id: 10101,
             name: "AHU-001".into(),
             points: vec![
                 PointSpec {
-                    label: "sat".into(),
-                    object_type: "analog_input".into(),
+                    label: "status".into(),
+                    object_type: "binary_input".into(),
                     units: None,
                     instance: 1,
-                    profile: ProfileSpec::Constant { value: 20.0 },
+                    profile: ProfileSpec::ConstantBool { value: true },
                 },
                 PointSpec {
                     label: "rat".into(),
@@ -90,19 +90,27 @@ mod tests {
                     instance: 2,
                     profile: ProfileSpec::Constant { value: 22.0 },
                 },
+                PointSpec {
+                    label: "sat".into(),
+                    object_type: "analog_input".into(),
+                    units: None,
+                    instance: 1,
+                    profile: ProfileSpec::Constant { value: 20.0 },
+                },
             ],
         };
         let sim_dev = SimulatedDevice::from_spec(&dev);
         let registry = build_device_registry(std::slice::from_ref(&sim_dev));
-        assert_eq!(registry.len(), 1);
-        assert_eq!(registry[0].object_list_len(), 2);
-        assert_eq!(
-            registry[0].object_list_entry(1),
-            Some((ObjectType::AnalogInput, 1))
-        );
-        assert_eq!(
-            registry[0].object_list_entry(2),
-            Some((ObjectType::AnalogInput, 2))
-        );
+        let entry = &registry[0];
+
+        assert_eq!(entry.object_list_len(), 3);
+        assert_eq!(entry.object_list_entry(0), None);
+        assert_eq!(entry.object_list_entry(1), Some((ObjectType::AnalogInput, 1)));
+        assert_eq!(entry.object_list_entry(2), Some((ObjectType::AnalogInput, 2)));
+        assert_eq!(entry.object_list_entry(3), Some((ObjectType::BinaryInput, 1)));
+        assert_eq!(entry.object_list_entry(4), None);
+
+        assert_eq!(entry.find_point(ObjectType::AnalogInput, 2).unwrap().label, "rat");
+        assert!(entry.find_point(ObjectType::AnalogInput, 99).is_none());
     }
 }

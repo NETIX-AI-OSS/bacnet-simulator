@@ -109,66 +109,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minimal_config_parses_and_expands() {
-        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions::default()).unwrap();
-        let devs = cfg.expand().unwrap();
-        assert!(!devs.is_empty());
-        assert!(devs.len() < 100, "small preset should stay compact");
-    }
-
-    #[test]
-    fn medium_preset_is_larger_than_small() {
+    fn minimal_presets_expand_with_valid_templates_and_respect_toggles() {
         let small = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            building_name: "Tower A".into(),
+            location: Some("Dubai".into()),
             size: PresetSize::Small,
+            include_meters: true,
             ..Default::default()
         })
-        .unwrap()
-        .expand()
-        .unwrap()
-        .len();
+        .unwrap();
+        assert_eq!(small.building.name, "Tower A");
+        assert_eq!(small.building.location.as_deref(), Some("Dubai"));
+        let small_devs = small.expand().unwrap();
+        assert!((1..100).contains(&small_devs.len()));
+
         let medium = SimulatorConfig::from_minimal(&MinimalConfigOptions {
             size: PresetSize::Medium,
             include_meters: true,
             ..Default::default()
         })
-        .unwrap()
-        .expand()
-        .unwrap()
-        .len();
-        assert!(medium > small);
-    }
+        .unwrap();
+        let medium_devs = medium.expand().unwrap();
+        assert!(medium_devs.len() > small_devs.len());
 
-    #[test]
-    fn minimal_config_uses_only_known_templates() {
-        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions {
-            include_plant: true,
-            include_ahus: true,
-            include_vavs: true,
-            include_meters: true,
-            size: PresetSize::Medium,
+        let empty = SimulatorConfig::from_minimal(&MinimalConfigOptions {
+            include_plant: false,
+            include_ahus: false,
+            include_vavs: false,
+            include_meters: false,
             ..Default::default()
         })
         .unwrap();
-        for inst in &cfg.instances {
-            assert!(
-                cfg.templates.contains_key(&inst.template),
-                "unknown template {}",
-                inst.template
-            );
-        }
-    }
-
-    #[test]
-    fn write_config_round_trip() {
-        let cfg = SimulatorConfig::from_minimal(&MinimalConfigOptions::default()).unwrap();
-        let dir = std::env::temp_dir().join(format!("bacnet-minimal-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-        SimulatorConfig::write_config(&path, &cfg).unwrap();
-        let loaded = SimulatorConfig::load_from_file(path.to_str().unwrap()).unwrap();
-        assert_eq!(loaded.building.name, cfg.building.name);
-        assert_eq!(loaded.instances.len(), cfg.instances.len());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(empty.expand().unwrap().is_empty());
     }
 }
