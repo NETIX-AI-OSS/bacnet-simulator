@@ -33,6 +33,7 @@ jobs:
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
+        if: ${{ runner.environment == 'github-hosted' }}
 
       - name: Build
         run: cargo build --release --locked
@@ -78,6 +79,7 @@ jobs:
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           key: ${{ matrix.target }}
 
@@ -150,6 +152,7 @@ jobs:
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           key: ${{ matrix.target }}
 
@@ -218,6 +221,7 @@ jobs:
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           key: ${{ matrix.target }}
 
